@@ -22,10 +22,14 @@
 
 #include "rsync.h"
 
+extern void look_for_rename(struct file_struct *, char *);
+
 extern int am_root;
 extern int dry_run;
 extern int make_backups;
 extern int max_delete;
+extern int fuzzy_tree;
+extern struct file_list *cur_flist;
 extern char *backup_dir;
 extern char *backup_suffix;
 extern int backup_suffix_len;
@@ -124,6 +128,8 @@ static void restore_directory_backup_mode(const char *path, const STRUCT_STAT *o
  * its contents, otherwise just checks for content.  Returns DR_SUCCESS or
  * DR_NOT_EMPTY.  Note that fname must point to a MAXPATHLEN buffer!  (The
  * buffer is used for recursion, but returned unchanged.)
+ *
+ * Note: --fuzzy-tree may use this routine with DEL_NO_DELETIONS set!
  */
 static enum delret delete_dir_contents(char *fname, uint16 flags, BOOL back_up_dirs)
 {
@@ -143,7 +149,9 @@ static enum delret delete_dir_contents(char *fname, uint16 flags, BOOL back_up_d
 	save_filters = push_local_filters(fname, dlen);
 
 	non_perishable_cnt = 0;
+	file_extra_cnt += SUM_EXTRA_CNT;
 	dirlist = get_dirlist(fname, dlen, 0);
+	file_extra_cnt -= SUM_EXTRA_CNT;
 	ret = non_perishable_cnt ? DR_NOT_EMPTY : DR_SUCCESS;
 
 	if (!dirlist->used)
@@ -200,15 +208,18 @@ static enum delret delete_dir_contents(char *fname, uint16 flags, BOOL back_up_d
 		if (!(fp->mode & S_IWUSR) && !am_root && fp->flags & FLAG_OWNED_BY_US)
 			restore_mode = del_chmod(fname, fp->mode | S_IWUSR) == 0 && back_up;
 		/* Save stack by recursing to ourself directly. */
-		if (S_ISDIR(fp->mode)
-		 && delete_dir_contents(fname, flags | DEL_RECURSE, back_up_dirs) != DR_SUCCESS) {
-			ret = DR_NOT_EMPTY;
-			if (back_up) {
-				if (restore_mode)
-					restore_directory_backup_mode(fname, &st);
-				continue;
+		if (S_ISDIR(fp->mode)) {
+			if (delete_dir_contents(fname, flags | DEL_RECURSE, back_up_dirs) != DR_SUCCESS) {
+				ret = DR_NOT_EMPTY;
+				if (back_up) {
+					if (restore_mode)
+						restore_directory_backup_mode(fname, &st);
+					continue;
+				}
 			}
-		}
+		} else if (fuzzy_tree && S_ISREG(fp->mode)
+		 && flist_find_ignore_dirness(cur_flist, fp) < 0)
+			look_for_rename(fp, fname);
 		if (delete_item_with_stat(fname, fp->mode, flags, back_up ? &st : NULL) != DR_SUCCESS) {
 			if (restore_mode)
 				restore_directory_backup_mode(fname, &st);
@@ -269,6 +280,11 @@ static enum delret delete_item_with_stat(char *fbuf, uint16 mode, uint16 flags,
 			goto check_ret;
 		/* OK: try to delete the directory. */
 	}
+
+	/* The rename scan piggybacks on the delete scan; don't actually delete
+	 * anything when we're only looking for alternate basis files. */
+	if (flags & DEL_NO_DELETIONS)
+		return DR_SUCCESS;
 
 	if (!(flags & DEL_MAKE_ROOM) && max_delete >= 0 && stats.deleted_files >= max_delete) {
 		skipped_deletes++;

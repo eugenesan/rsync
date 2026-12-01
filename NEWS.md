@@ -2,6 +2,14 @@
 
 ## Enhancements
 
+- Add `--fuzzy-tree` to look for a delta basis anywhere in the destination
+  tree instead of just the new file's own directory. Matching uses size and
+  mtime, or whole-file checksums with `--checksum`; a similarly-named file is
+  used when no exact match exists. The delta algorithm verifies the result, so
+  a coincidental match cannot corrupt the destination. A staged basis is only
+  hard-linked to the old file when that file is deleted before the generator
+  runs; otherwise a private copy is staged so surviving files and backups are
+  unchanged. Based on the rsync-patches detect-renamed work by Matt McCutchen.
 - Accept `TCP_CONGESTION=NAME` in socket options on supported Linux builds.
   Distinguish unknown names, unavailable options and malformed values.
 - Add `--placement-log` for local receivers to record verified regular files

@@ -72,6 +72,7 @@ extern int non_perishable_cnt;
 extern int prune_empty_dirs;
 extern int copy_links;
 extern int copy_unsafe_links;
+extern int fuzzy_tree;
 extern int insecure_links;
 extern int filesfrom_owner_walk_override;
 extern int protocol_version;
@@ -141,6 +142,8 @@ static dev_t tmp_rdev;
 static int64 tmp_dev = -1, tmp_ino;
 #endif
 static char tmp_sum[MAX_DIGEST_LEN];
+
+struct file_list the_fattr_list;
 
 #ifdef ST_MTIME_NSEC
 /* Return st_mtim nsec if it is in the wire-valid range, else 0. */
@@ -595,6 +598,48 @@ static inline int path_is_daemon_excluded(char *path, int ignore_filename)
 static inline int is_excluded(const char *fname, int is_dir, int filter_level)
 {
 	return name_is_excluded(fname, is_dir ? NAME_IS_DIR : NAME_IS_FILE, filter_level);
+}
+
+/* Sort the file list into the order used by the --fuzzy-tree search:
+ * length, then checksum (with --checksum) or mtime, then basename, then
+ * dirname.  Entries that cannot be alternate basis files sort first. */
+static int fattr_compare(const void *file1, const void *file2)
+{
+	struct file_struct *f1 = *(struct file_struct **)file1;
+	struct file_struct *f2 = *(struct file_struct **)file2;
+	int64 len1 = F_LENGTH(f1), len2 = F_LENGTH(f2);
+	int diff;
+
+	if (!F_IS_ACTIVE(f1) || !S_ISREG(f1->mode) || !len1) {
+		if (!F_IS_ACTIVE(f2) || !S_ISREG(f2->mode) || !len2)
+			return 0;
+		return 1;
+	}
+	if (!F_IS_ACTIVE(f2) || !S_ISREG(f2->mode) || !len2)
+		return -1;
+
+	/* Don't use diff for values that are longer than an int. */
+	if (len1 != len2)
+		return len1 < len2 ? -1 : 1;
+
+	if (always_checksum > 0) {
+		diff = u_memcmp(F_SUM(f1), F_SUM(f2), flist_csum_len);
+		if (diff)
+			return diff;
+	} else if (f1->modtime != f2->modtime)
+		return f1->modtime < f2->modtime ? -1 : 1;
+
+	diff = u_strcmp(f1->basename, f2->basename);
+	if (diff)
+		return diff;
+
+	if (f1->dirname == f2->dirname)
+		return 0;
+	if (!f1->dirname)
+		return -1;
+	if (!f2->dirname)
+		return 1;
+	return u_strcmp(f1->dirname, f2->dirname);
 }
 
 static void send_directory(int f, struct file_list *flist,
@@ -3375,6 +3420,25 @@ struct file_list *recv_file_list(int f, int dir_ndx)
 	 * to specify the strip_root option here.  We rejected leading slashes
 	 * for a non-relative transfer in recv_file_entry(). */
 	flist_sort_and_clean(flist, relative_paths);
+
+	if (fuzzy_tree && flist->used) {
+		int j = flist->used;
+		the_fattr_list.used = j;
+		the_fattr_list.files = new_array(struct file_struct *, j);
+		if (!the_fattr_list.files)
+			out_of_memory("recv_file_list");
+		memcpy(the_fattr_list.files, flist->files,
+		       j * sizeof (struct file_struct *));
+		qsort(the_fattr_list.files, j,
+		      sizeof the_fattr_list.files[0], fattr_compare);
+		the_fattr_list.low = 0;
+		while (j-- > 0) {
+			struct file_struct *fp = the_fattr_list.files[j];
+			if (F_IS_ACTIVE(fp) && S_ISREG(fp->mode) && F_LENGTH(fp))
+				break;
+		}
+		the_fattr_list.high = j;
+	}
 
 	if (protocol_version < 30) {
 		/* Recv the io_error flag */
