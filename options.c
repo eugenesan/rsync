@@ -98,6 +98,7 @@ int am_sender = 0;
 int am_starting_up = 1;
 int relative_paths = -1;
 int implied_dirs = 1;
+int fuzzy_tree = 0;
 int missing_args = 0; /* 0 = FERROR_XFER, 1 = ignore, 2 = delete */
 int numeric_ids = 0;
 int msgs2stderr = 2; /* Default: send errors to stderr for local & remote-shell transfers */
@@ -768,6 +769,7 @@ static struct poptOption long_options[] = {
   {"compare-dest",     0,  POPT_ARG_STRING, 0, OPT_COMPARE_DEST, 0, 0 },
   {"copy-dest",        0,  POPT_ARG_STRING, 0, OPT_COPY_DEST, 0, 0 },
   {"link-dest",        0,  POPT_ARG_STRING, 0, OPT_LINK_DEST, 0, 0 },
+  {"fuzzy-tree",       0,  POPT_ARG_NONE,   &fuzzy_tree, 0, 0, 0 },
   {"fuzzy",           'y', POPT_ARG_NONE,   0, 'y', 0, 0 },
   {"no-fuzzy",         0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
   {"no-y",             0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
@@ -2624,7 +2626,7 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 		inplace = 1;
 	}
 
-	if (delay_updates && !partial_dir)
+	if ((delay_updates || fuzzy_tree) && !partial_dir)
 		partial_dir = tmp_partialdir;
 
 	if (inplace) {
@@ -2633,6 +2635,7 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 			snprintf(err_buf, sizeof err_buf,
 				 "--%s cannot be used with --%s\n",
 				 append_mode ? "append" : "inplace",
+				 fuzzy_tree ? "fuzzy-tree" :
 				 delay_updates ? "delay-updates" : "partial-dir");
 			goto cleanup;
 		}
@@ -3094,6 +3097,8 @@ void server_options(char **args, int *argc_p)
 			ADD_SERVER_ARG("--super");
 		if (size_only)
 			ADD_SERVER_ARG("--size-only");
+		if (fuzzy_tree)
+			ADD_SERVER_ARG("--fuzzy-tree");
 		if (do_stats)
 			ADD_SERVER_ARG("--stats");
 	} else {

@@ -634,6 +634,7 @@ has its own detailed description later in this manpage.
 --modify-window=NUM, -@  set the accuracy for mod-time comparisons
 --temp-dir=DIR, -T       create temporary files in directory DIR
 --fuzzy, -y              find similar file for basis if no dest file
+--fuzzy-tree             find a delta basis across the whole dest tree
 --compare-dest=DIR       also compare destination files relative to DIR
 --copy-dest=DIR          ... and include copies of unchanged files
 --link-dest=DIR          hardlink to files in DIR when unchanged
@@ -2901,6 +2902,27 @@ sign) if you want the local shell to expand it.
     Note that the use of the [`--delete`](#opt) option might get rid of any
     potential fuzzy-match files, so either use [`--delete-after`](#opt) or
     specify some filename exclusions if you need to prevent this.
+
+0.  `--fuzzy-tree`
+
+    Like [`--fuzzy`](#opt), but searches the whole destination tree (not just
+    the new file's directory) for a file that can serve as a delta basis.
+    Matching uses size and modified time, or whole-file checksums when
+    [`--checksum`](#opt) (`-c`) is given. If no exact match is found, a
+    similarly-named file is used, as with `--fuzzy`, so a file that was both
+    moved and edited can still benefit from a nearby basis.
+
+    The basis is staged in the partial-dir (by default ".~tmp~"), and the delta
+    algorithm verifies the data, so a coincidental match cannot corrupt the
+    destination. When the old file is deleted before the generator runs
+    (`--delete-before` or `--delete-during`), the staged file is a hard link to
+    it and the delta is applied in place; otherwise a private copy is staged
+    so that the old file and any backup of it remain unchanged. The staged
+    basis is renamed into place as the transfer progresses.
+
+    This option conflicts with [`--inplace`](#opt) and [`--append`](#opt), and
+    is most useful together with [`--delete`](#opt). Use `-c` when exact
+    checksum matching is desired.
 
 0.  `--compare-dest=DIR`
 

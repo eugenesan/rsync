@@ -47,6 +47,14 @@
   Solaris 10.
 
 ### ENHANCEMENTS:
+- Added `--fuzzy-tree` to look for a delta basis anywhere in the destination
+  tree instead of just the new file's own directory. Matching uses size and
+  mtime, or whole-file checksums with `--checksum`; a similarly-named file is
+  used when no exact match exists. The delta algorithm verifies the result, so
+  a coincidental match cannot corrupt the destination. A staged basis is only
+  hard-linked to the old file when that file is deleted before the generator
+  runs; otherwise a private copy is staged so surviving files and backups are
+  unchanged. Based on the rsync-patches detect-renamed work by Matt McCutchen.
 - Added `--nice` to adjust CPU and I/O scheduling priorities for local and
   remote rsync processes. Daemon clients and rrsync cannot raise server-side
   priorities.

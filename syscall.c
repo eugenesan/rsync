@@ -2251,6 +2251,29 @@ void trim_trailing_slashes(char *name)
 	}
 }
 
+/* Create a directory and any missing parent directories.  Used for the
+ * --fuzzy-tree partial-dir staging area, which may be a relative path
+ * with more than one component.  The mode is applied to every directory
+ * we create, and the symlink-safe do_mkdir_at() variant is used so this is
+ * safe on the receiving side. */
+int do_mkdir_path(char *fname, mode_t mode)
+{
+	char fnametmp[MAXPATHLEN], *slash;
+	STRUCT_STAT st;
+
+	if (!fname || !*fname)
+		return -1;
+	strlcpy(fnametmp, fname, sizeof fnametmp);
+	slash = strrchr(fnametmp, '/');
+	if (slash && slash != fnametmp) {
+		*slash = '\0';
+		if ((do_stat(fnametmp, &st) < 0 || !S_ISDIR(st.st_mode))
+		 && do_mkdir_path(fnametmp, mode) < 0)
+			return -1;
+	}
+	return do_mkdir_at(fname, mode);
+}
+
 int do_mkdir(char *path, mode_t mode)
 {
 	if (dry_run) return 0;

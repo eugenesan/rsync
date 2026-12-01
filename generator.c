@@ -53,6 +53,7 @@ extern int delete_mode;
 extern int delete_before;
 extern int delete_during;
 extern int delete_after;
+extern int fuzzy_tree;
 extern int missing_args;
 extern int msgdone_cnt;
 extern int ignore_errors;
@@ -102,12 +103,14 @@ extern uid_t our_uid;
 extern char *tmpdir;
 extern char *basis_dir[MAX_BASIS_DIRS+1];
 extern struct file_list *cur_flist, *first_flist, *dir_flist;
+extern struct file_list the_fattr_list;
 extern filter_rule_list filter_list, daemon_filter_list;
 
 int maybe_ATTRS_REPORT = 0;
 int maybe_ATTRS_ACCURATE_TIME = 0;
 
 static dev_t dev_zero;
+static int unexplored_dirs = 1;
 static int deldelay_size = 0, deldelay_cnt = 0;
 static char *deldelay_buf = NULL;
 static int deldelay_fd = -1;
@@ -312,18 +315,175 @@ static void do_delayed_deletions(char *delbuf)
 		close(deldelay_fd);
 }
 
+/* Search for a regular file that matches either (1) the size & modified
+ * time (plus the basename, if possible) or (2) the size & checksum.  If
+ * we find an exact match down to the dirname, return -1 because we found
+ * an up-to-date file in the transfer, not a renamed file. */
+static int fattr_find(struct file_struct *f, char *fname)
+{
+	int low = the_fattr_list.low, high = the_fattr_list.high;
+	int mid, ok_match = -1, good_match = -1;
+	struct file_struct *fmid;
+	int diff;
+
+	while (low <= high) {
+		mid = (low + high) / 2;
+		fmid = the_fattr_list.files[mid];
+		if (F_LENGTH(fmid) != F_LENGTH(f)) {
+			if (F_LENGTH(fmid) < F_LENGTH(f))
+				low = mid + 1;
+			else
+				high = mid - 1;
+			continue;
+		}
+		if (always_checksum > 0) {
+			/* We use the FLAG_FILE_SENT flag to indicate when we
+			 * have computed the checksum for an entry. */
+			if (!(f->flags & FLAG_FILE_SENT)) {
+				STRUCT_STAT st;
+				if (fmid->modtime == f->modtime
+				 && f_name_cmp(fmid, f) == 0)
+					return -1; /* assume we can't help */
+				memset(&st, 0, sizeof st);
+				st.st_size = F_LENGTH(f);
+				st.st_mtime = f->modtime;
+				file_checksum(fname, &st, F_SUM(f));
+				f->flags |= FLAG_FILE_SENT;
+			}
+			diff = u_memcmp(F_SUM(fmid), F_SUM(f), flist_csum_len);
+			if (diff) {
+				if (diff < 0)
+					low = mid + 1;
+				else
+					high = mid - 1;
+				continue;
+			}
+		} else {
+			if (fmid->modtime != f->modtime) {
+				if (fmid->modtime < f->modtime)
+					low = mid + 1;
+				else
+					high = mid - 1;
+				continue;
+			}
+		}
+		ok_match = mid;
+		diff = u_strcmp(fmid->basename, f->basename);
+		if (diff == 0) {
+			good_match = mid;
+			if (fmid->dirname == f->dirname)
+				return -1; /* file is up-to-date */
+			if (!fmid->dirname) {
+				low = mid + 1;
+				continue;
+			}
+			if (!f->dirname) {
+				high = mid - 1;
+				continue;
+			}
+			diff = u_strcmp(fmid->dirname, f->dirname);
+			if (diff == 0)
+				return -1; /* file is up-to-date */
+		}
+		if (diff < 0)
+			low = mid + 1;
+		else
+			high = mid - 1;
+	}
+
+	/* A file that was both moved and edited will fail the exact quick
+	 * check.  Fall back to the same name-similarity scoring that --fuzzy
+	 * uses, but across the whole file list.  The delta algorithm still
+	 * verifies the data, so a wrong guess only costs a little I/O. */
+	if (fuzzy_tree && good_match < 0 && ok_match < 0) {
+		uint32 lowest = 25 << 16; /* ignore a distance greater than 25 */
+		int j, best_match = -1;
+		int64 want_len = F_LENGTH(f);
+
+		for (j = the_fattr_list.low; j <= the_fattr_list.high; j++) {
+			struct file_struct *fp = the_fattr_list.files[j];
+			int64 cand_len;
+			uint32 dist;
+
+			if (!F_IS_ACTIVE(fp) || !S_ISREG(fp->mode))
+				continue;
+			cand_len = F_LENGTH(fp);
+			if (!cand_len || cand_len < want_len / 4 || cand_len > want_len * 4)
+				continue;
+			dist = fuzzy_distance(fp->basename, strlen(fp->basename),
+					f->basename, strlen(f->basename), lowest);
+			if (dist <= lowest) {
+				lowest = dist;
+				best_match = j;
+			}
+		}
+		return best_match;
+	}
+
+	return good_match >= 0 ? good_match : ok_match;
+}
+
+void look_for_rename(struct file_struct *file, char *fname)
+{
+	struct file_struct *fp;
+	char *partialptr, *fn;
+	STRUCT_STAT st;
+	int ndx;
+
+	if (!partial_dir || (ndx = fattr_find(file, fname)) < 0)
+		return;
+
+	fp = the_fattr_list.files[ndx];
+	fn = f_name(fp, NULL);
+	/* We don't provide an alternate-basis file if there is a basis file. */
+	if (link_stat(fn, &st, 0) == 0)
+		return;
+
+	if (!dry_run) {
+		STRUCT_STAT src_st;
+		if ((partialptr = partial_dir_fname(fn)) == NULL
+		 || !handle_partial_dir(partialptr, PDIR_CREATE))
+			return;
+		/* A hard link is cheap, but rsync applies the delta in place to
+		 * the staged basis.  That would also modify the old file (and
+		 * any backup of it) unless the old path is removed before the
+		 * generator runs.  Otherwise make a private copy instead. */
+		if (delete_before || delete_during == 1) {
+			if (do_link(fname, partialptr) != 0) {
+				if (errno != EEXIST)
+					handle_partial_dir(partialptr, PDIR_DELETE);
+				return;
+			}
+		} else {
+			if (link_stat(fname, &src_st, 0) < 0
+			 || copy_file(fname, partialptr, -1, src_st.st_mode) < 0) {
+				handle_partial_dir(partialptr, PDIR_DELETE);
+				return;
+			}
+		}
+	}
+
+	if (INFO_GTE(COPY, 1))
+		rprintf(FINFO, "found tree basis: %s => %s\n", fname, fn);
+}
+
 /* This function is used to implement per-directory deletion, and is used by
  * all the --delete-WHEN options.  Note that the fbuf pointer must point to a
  * MAXPATHLEN buffer with the name of the directory in it (the functions we
  * call will append names onto the end, but the old dir value will be restored
- * on exit). */
-static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
+ * on exit).
+ *
+ * Note: --fuzzy-tree may use this routine with DEL_NO_DELETIONS set!
+ */
+static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev,
+			  int del_flags)
 {
 	static int already_warned = 0;
 	static struct hashtable *dev_tbl;
 	struct file_list *dirlist;
-	char delbuf[MAXPATHLEN];
-	int dlen, i;
+	char *p, delbuf[MAXPATHLEN];
+	unsigned remainder;
+	int dlen, i, restore_dot = 0;
 
 	if (!fbuf) {
 		change_local_filter_dir(NULL, 0, 0);
@@ -337,16 +497,21 @@ static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
 		maybe_send_keepalive(time(NULL), MSK_ALLOW_FLUSH);
 
 	if (io_error & IOERR_GENERAL && !ignore_errors) {
-		if (already_warned)
+		if (!already_warned) {
+			rprintf(FINFO,
+			    "IO error encountered -- skipping file deletion\n");
+			already_warned = 1;
+		}
+		if (!fuzzy_tree)
 			return;
-		rprintf(FINFO,
-			"IO error encountered -- skipping file deletion\n");
-		already_warned = 1;
-		return;
+		del_flags |= DEL_NO_DELETIONS;
 	}
 
 	dlen = strlen(fbuf);
 	change_local_filter_dir(fbuf, dlen, F_DEPTH(file));
+
+	if (fuzzy_tree)
+		unexplored_dirs--;
 
 	if (one_file_system) {
 		if (!dev_tbl)
@@ -362,6 +527,14 @@ static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
 	}
 
 	dirlist = get_dirlist(fbuf, dlen, 0);
+
+	p = fbuf + dlen;
+	if (dlen == 1 && *fbuf == '.') {
+		restore_dot = 1;
+		p = fbuf;
+	} else if (dlen != 1 || *fbuf != '/')
+		*p++ = '/';
+	remainder = MAXPATHLEN - (p - fbuf);
 
 	/* If an item in dirlist is not found in flist, delete it
 	 * from the filesystem. */
@@ -380,16 +553,25 @@ static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
 		 * a delete_item call with a DEL_MAKE_ROOM flag. */
 		if (flist_find_ignore_dirness(cur_flist, fp) < 0) {
 			int flags = DEL_RECURSE;
+			if (fuzzy_tree && S_ISREG(fp->mode)) {
+				strlcpy(p, fp->basename, remainder);
+				look_for_rename(fp, fbuf);
+			}
 			if (!(fp->mode & S_IWUSR) && !am_root && fp->flags & FLAG_OWNED_BY_US)
 				flags |= DEL_NO_UID_WRITE;
 			f_name(fp, delbuf);
-			if (delete_during == 2) {
-				if (!remember_delete(fp, delbuf, flags))
+			if (delete_during == 2 && !(del_flags & DEL_NO_DELETIONS)) {
+				if (!remember_delete(fp, delbuf, del_flags | flags))
 					break;
 			} else
-				delete_item(delbuf, fp->mode, flags);
-		}
+				delete_item(delbuf, fp->mode, del_flags | flags);
+		} else if (fuzzy_tree && S_ISDIR(fp->mode))
+			unexplored_dirs++;
 	}
+
+	if (restore_dot)
+		fbuf[0] = '.';
+	fbuf[dlen] = '\0';
 
 	flist_free(dirlist);
 }
@@ -426,9 +608,9 @@ static void do_delete_pass(void)
 		 || !S_ISDIR(st.st_mode))
 			continue;
 
-		delete_in_dir(fbuf, file, st.st_dev);
+		delete_in_dir(fbuf, file, st.st_dev, 0);
 	}
-	delete_in_dir(NULL, NULL, dev_zero);
+	delete_in_dir(NULL, NULL, dev_zero, 0);
 
 	if (INFO_GTE(FLIST, 2) && !am_server) {
 		rprintf(FINFO, "                    ");
@@ -1394,6 +1576,7 @@ static void list_file_entry(struct file_struct *f)
 	}
 }
 
+static struct bitbag *delayed_bits = NULL;
 static int phase = 0;
 static int dflt_perms;
 
@@ -1960,9 +2143,12 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 		}
 		else if (delete_during && f_out != -1 && !phase
 		    && !(file->flags & FLAG_MISSING_DIR)) {
-			if (file->flags & FLAG_CONTENT_DIR)
-				delete_in_dir(fname, file, real_sx.st.st_dev);
-			else
+			if (file->flags & FLAG_CONTENT_DIR) {
+				if (fuzzy_tree && real_ret != 0)
+					unexplored_dirs++;
+				delete_in_dir(fname, file, real_sx.st.st_dev,
+					      delete_during < 0 ? DEL_NO_DELETIONS : 0);
+			} else
 				change_local_filter_dir(fname, strlen(fname), F_DEPTH(file));
 		}
 		prior_dir_file = file;
@@ -2258,8 +2444,14 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
 			goto cleanup;
 		}
 #endif
-		if (stat_errno == ENOENT)
+		if (stat_errno == ENOENT) {
+			if (fuzzy_tree && unexplored_dirs > 0
+			 && F_LENGTH(file)) {
+				bitbag_set_bit(delayed_bits, ndx);
+				return;
+			}
 			goto notify_others;
+		}
 		rsyserr(FERROR_XFER, stat_errno, "recv_generator: failed to stat %s",
 			full_fname(fname));
 		goto cleanup;
@@ -2799,6 +2991,7 @@ static void create_deferred_symlinks(void)
 
 void generate_files(int f_out, const char *local_name)
 {
+	struct file_list *delayed_flist = cur_flist;
 	int i, ndx, next_loopchk = 0;
 	char fbuf[MAXPATHLEN];
 	int itemizing;
@@ -2836,6 +3029,12 @@ void generate_files(int f_out, const char *local_name)
 	if (DEBUG_GTE(GENR, 1))
 		rprintf(FINFO, "generator starting pid=%d\n", (int)getpid());
 
+	if (fuzzy_tree) {
+		delayed_bits = bitbag_create(cur_flist->used);
+		if (!delete_before && !delete_during)
+			delete_during = -1;
+	}
+
 	if (delete_before && !solo_file && cur_flist->used > 0)
 		do_delete_pass();
 	if (delete_during == 2) {
@@ -2844,7 +3043,7 @@ void generate_files(int f_out, const char *local_name)
 	}
 	info_levels[INFO_FLIST] = info_levels[INFO_PROGRESS] = 0;
 
-	if (append_mode > 0 || whole_file < 0)
+	if (append_mode > 0 || fuzzy_tree || whole_file < 0)
 		whole_file = 0;
 	if (DEBUG_GTE(FLIST, 1)) {
 		rprintf(FINFO, "delta-transmission %s\n",
@@ -2881,7 +3080,7 @@ void generate_files(int f_out, const char *local_name)
 						dirdev = MAKEDEV(DEV_MAJOR(devp), DEV_MINOR(devp));
 					} else
 						dirdev = MAKEDEV(0, 0);
-					delete_in_dir(fbuf, fp, dirdev);
+					delete_in_dir(fbuf, fp, dirdev, 0);
 				} else
 					change_local_filter_dir(fbuf, strlen(fbuf), F_DEPTH(fp));
 			}
@@ -2928,7 +3127,41 @@ void generate_files(int f_out, const char *local_name)
 	} while ((cur_flist = cur_flist->next) != NULL);
 
 	if (delete_during)
-		delete_in_dir(NULL, NULL, dev_zero);
+		delete_in_dir(NULL, NULL, dev_zero, 0);
+	if (fuzzy_tree) {
+		if (delete_during < 0)
+			delete_during = 0;
+		fuzzy_tree = 0;
+
+		/* Some new files had to wait until the whole destination was
+		 * scanned for rename candidates.  Turn their delayed bits back
+		 * into the original file-list index (which may not be the same
+		 * as the sorted array index when --iconv is in use). */
+		for (i = -1; (i = bitbag_next_bit(delayed_bits, i)) >= 0; ) {
+			struct file_struct *file = NULL;
+			int j, file_ndx;
+
+			if (unsort_ndx) {
+				for (j = delayed_flist->low; j <= delayed_flist->high; j++) {
+					struct file_struct *fp = delayed_flist->sorted[j];
+					if (F_NDX(fp) == i) {
+						file = fp;
+						break;
+					}
+				}
+			} else if (i >= 0 && i < delayed_flist->used)
+				file = delayed_flist->files[i];
+			if (!file)
+				continue;
+			file_ndx = unsort_ndx ? F_NDX(file) : i;
+			if (local_name)
+				strlcpy(fbuf, local_name, sizeof fbuf);
+			else
+				f_name(file, fbuf);
+			recv_generator(fbuf, file, file_ndx, itemizing, code, f_out);
+		}
+		delayed_bits = NULL; /* one-shot; the allocation lives until exit */
+	}
 	phase++;
 	if (DEBUG_GTE(GENR, 1))
 		rprintf(FINFO, "generate_files phase=%d\n", phase);
