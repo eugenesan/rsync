@@ -1,3 +1,18 @@
+# NEWS for the --fuzzy-tree branch (on top of rsync 3.5.2)
+
+## Changes in this version:
+
+### ENHANCEMENTS:
+- Added `--fuzzy-tree`, which looks anywhere in the destination tree for a
+  basis for a missing file, so renamed, moved and copied files and
+  directories are not sent again.  Identical files are hard-linked (with
+  `--delete`) or copied locally; changed ones are used as read-only delta
+  bases.  Old files are never modified.  Where the filesystem supports reflinks, copies and
+  delta updates share the unchanged blocks, so only changed data is written.
+  Elsewhere, a delta basis with the same size and mtime second is verified
+  block by block and hard-linked if it is identical, so it is not rewritten.
+  The "4 KiB logical blocks touched" statistic includes local copies.
+
 # NEWS for rsync 3.5.2 (4 Nov 2026)
 
 ## Changes in this version:

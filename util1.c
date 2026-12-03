@@ -29,6 +29,7 @@
 #endif
 
 extern int dry_run;
+extern int fuzzy_tree;
 extern int module_id;
 extern int do_fsync;
 extern int protect_args;
@@ -449,6 +450,11 @@ int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
 		}
 	}
 
+	/* With --fuzzy-tree, share the data instead of copying it where the
+	 * filesystem supports reflinks (this writes no data blocks). */
+	if (fuzzy_tree && do_clone_fd(ofd, ifd) == 0)
+		goto copied;
+
 #ifdef SUPPORT_PREALLOCATION
 	if (preallocate_files) {
 		STRUCT_STAT srcst;
@@ -465,7 +471,13 @@ int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
 	}
 #endif
 
+	if (fuzzy_tree)
+		reset_block_tracker();
 	while ((len = safe_read(ifd, buf, sizeof buf)) > 0) {
+		/* --fuzzy-tree copies files the receiver never sees: count
+		 * them with the receiver's writes. */
+		if (fuzzy_tree)
+			track_block_touches(ofd, offset, len);
 		if (full_write(ofd, buf, len) < 0) {
 			int save_errno = errno;
 			rsyserr(FERROR_XFER, errno, "write %s", full_fname(dest));
@@ -499,6 +511,7 @@ int copy_file(const char *source, const char *dest, int tmpfilefd, mode_t mode)
 #endif
 	}
 
+  copied:
 	if (do_fsync && fsync(ofd) < 0) {
 		int save_errno = errno;
 		rsyserr(FERROR, errno, "fsync failed on %s", full_fname(dest));

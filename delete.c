@@ -25,6 +25,7 @@
 extern int am_root;
 extern int make_backups;
 extern int max_delete;
+extern int fuzzy_tree;
 extern char *backup_dir;
 extern char *backup_suffix;
 extern int backup_suffix_len;
@@ -152,7 +153,11 @@ static enum delret delete_dir_contents(char *fname, uint16 flags)
 		}
 
 		strlcpy(p, fp->basename, remainder);
-		if (!(fp->mode & S_IWUSR) && !am_root && fp->flags & FLAG_OWNED_BY_US)
+		/* A deferred --fuzzy-tree basis is still hard-linked to its new
+		 * name: chmod before unlink would change the new file's mode too.
+		 * Unlinking needs no write permission on the file. */
+		if (!(fp->mode & S_IWUSR) && !am_root && fp->flags & FLAG_OWNED_BY_US
+		    && !(fuzzy_tree && fuzzy_tree_is_deferred_basis(fname, fp->mode)))
 			del_chmod(fname, fp->mode | S_IWUSR);
 		/* Save stack by recursing to ourself directly. */
 		if (S_ISDIR(fp->mode)) {
@@ -198,6 +203,11 @@ enum delret delete_item(char *fbuf, uint16 mode, uint16 flags)
 		rprintf(FINFO, "delete_item(%s) mode=%o flags=%d\n",
 			fbuf, (int)mode, (int)flags);
 	}
+
+	/* A --fuzzy-tree basis (or a directory holding one) is deleted at the
+	 * end of the transfer, once it is no longer needed. */
+	if (fuzzy_tree && fuzzy_tree_defer_delete(fbuf, mode, flags))
+		return DR_SUCCESS;
 
 	if (flags & DEL_NO_UID_WRITE)
 		del_chmod(fbuf, mode | S_IWUSR);
