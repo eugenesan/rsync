@@ -307,6 +307,16 @@ def test(context: TestContext):
         if 'cloned fuzzy-tree basis' not in log:
             test_fail('reflink-capable destination did not clone the tree basis')
         check_basis(basis, original, attrs, output)
+        dest = context.scratch / 'cloned-basis-baseline'
+        basis = put(dest / old_entry, original, stamp - 60, 0o600)
+        attrs = attributes(basis)
+        log = transfer_data(context.source, dest, '--fuzzy-tree',
+                            '--no-fuzzy-tree-extended', scan=True)
+        check_stats(dest, log, len(updated), unchanged)
+        output = check_output(dest, log, unchanged)
+        if 'cloned fuzzy-tree basis' in log:
+            test_fail('--no-fuzzy-tree-extended still cloned the tree basis')
+        check_basis(basis, original, attrs, output)
 
     dest = context.scratch / 'inplace-basis'
     basis = put(dest / old_entry, original, stamp - 60, 0o600)
@@ -513,7 +523,6 @@ def test(context: TestContext):
         ('explicit-whole-file', (old_entry,), ('--fuzzy-tree', '--whole-file'), False),
         ('whole-file-remote-option', (old_entry,), ('--fuzzy-tree', '--whole-file', '-M--fsync'), False),
         ('ambiguous', (old_entry, 'other/report'), ('--fuzzy-tree',), True),
-        ('same-parent-rename', ('new/report.previous',), ('--fuzzy-tree',), True),
         ('wrong-name', ('old/unrelated.previous',), ('--fuzzy-tree',), True),
     ):
         dest = context.scratch / label
@@ -528,6 +537,54 @@ def test(context: TestContext):
         attrs = attributes(basis)
         output = transfer(dest, unchanged, *options, scan=True)
         check_basis(basis, original, attrs, output)
+
+    dest = context.scratch / 'same-parent-rename'
+    basis = put(dest / 'new/report.previous', original, stamp - 60, 0o600)
+    attrs = attributes(basis)
+    output = transfer(dest, unchanged, '--fuzzy-tree', scan=True)
+    check_basis(basis, original, attrs, output)
+    dest = context.scratch / 'same-parent-rename-baseline'
+    basis = put(dest / 'new/report.previous', original, stamp - 60, 0o600)
+    log = transfer_data(context.source, dest, '--fuzzy-tree', '--no-fuzzy-tree-extended',
+                        scan=True)
+    check_stats(dest, log, len(updated), 0)
+    expect_refusal('upstream-filter',
+                   '--fuzzy-tree cannot be combined with filters, --files-from or directory markers',
+                   '--no-fuzzy-tree-extended', '--exclude=/unused/')
+
+    # Extended matching: case-insensitive basename, longest-common-substring
+    # similarity, and same-directory similar names even when sizes differ
+    # beyond the baseline size window.
+    ext_src = context.scratch / 'extended-source'
+    ext_dest = context.scratch / 'extended-dest'
+    put(ext_src / 'new/ABC.bin', updated, stamp, 0o640)
+    put(ext_dest / 'old/abc.bin', original, stamp - 60, 0o600)
+    put(ext_dest / 'old/zzz.bin', different, stamp - 60, 0o600)
+    check_stats(ext_dest, transfer_data(ext_src, ext_dest, '--fuzzy-tree', scan=True),
+                len(updated), unchanged)
+    if (ext_dest / 'new/ABC.bin').read_bytes() != updated:
+        test_fail('extended case-insensitive basename transfer produced incorrect data')
+
+    lcs_src = context.scratch / 'lcs-source'
+    lcs_dest = context.scratch / 'lcs-dest'
+    put(lcs_src / 'new/Reported-20261201.txt', updated, stamp, 0o640)
+    put(lcs_dest / 'old/unreported.txt', original, stamp - 60, 0o600)
+    put(lcs_dest / 'other/zzzzzzzz.txt', different, stamp - 60, 0o600)
+    check_stats(lcs_dest, transfer_data(lcs_src, lcs_dest, '--fuzzy-tree', scan=True),
+                len(updated), unchanged)
+    if (lcs_dest / 'new/Reported-20261201.txt').read_bytes() != updated:
+        test_fail('extended longest-common-substring transfer produced incorrect data')
+
+    sd_src = context.scratch / 'samedir-source'
+    sd_dest = context.scratch / 'samedir-dest'
+    sd_old = original[:48 * block]
+    sd_new = sd_old + b'\xaa' * (16 * block)
+    put(sd_src / 'new/notes-v2.dat', sd_new, stamp, 0o640)
+    put(sd_dest / 'new/notes-v1.dat', sd_old, stamp - 60, 0o600)
+    sd_log = transfer_data(sd_src, sd_dest, '--fuzzy-tree', scan=True)
+    check_stats(sd_dest, sd_log, len(sd_new), 48 * block)
+    if (sd_dest / 'new/notes-v2.dat').read_bytes() != sd_new:
+        test_fail('extended same-directory transfer produced incorrect data')
 
     old_umask = os.umask(0o027)
     try:

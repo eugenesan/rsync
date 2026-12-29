@@ -74,6 +74,7 @@ extern filter_rule_list daemon_filter_list;
 extern OFF_T preallocated_len;
 extern int fuzzy_basis;
 extern int fuzzy_tree;
+extern int fuzzy_tree_extended;
 #ifdef SUPPORT_FUZZY_TREE
 extern int basis_ticket_liveness_fd;
 #endif
@@ -1391,8 +1392,9 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 			} else if (updating_basis_or_equiv)
 				cleanup_set(NULL, NULL, file, fd1, fd2);
 #ifdef SUPPORT_FUZZY_TREE
-			else if (tree_basis && fd1 != -1 && S_ISREG(st.st_mode)
-			      && st.st_size > 0 && sparse_files <= 0 && !write_to_device) {
+			else if (fuzzy_tree_extended && tree_basis && fd1 != -1
+			      && S_ISREG(st.st_mode) && st.st_size > 0
+			      && sparse_files <= 0 && !write_to_device) {
 				STRUCT_STAT st2;
 				/* A new --inplace file starts empty; a tree basis can be cloned
 				 * into it before the delta writes. */
@@ -1416,9 +1418,9 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
 			 * start as a reflink clone of it.  Every matched block is
 			 * already in place; receive_data() then writes only the
 			 * literal data (and any matched blocks that moved). */
-			if (fd2 != -1 && tree_basis && fd1 != -1 && S_ISREG(st.st_mode)
-			 && st.st_size > 0 && sparse_files <= 0 && !write_to_device
-			 && do_clone_fd(fd2, fd1) == 0) {
+			if (fd2 != -1 && fuzzy_tree_extended && tree_basis && fd1 != -1
+			 && S_ISREG(st.st_mode) && st.st_size > 0 && sparse_files <= 0
+			 && !write_to_device && do_clone_fd(fd2, fd1) == 0) {
 				cloned_basis = True;
 				updating_basis_or_equiv = 1;
 				if (DEBUG_GTE(FUZZY, 2))

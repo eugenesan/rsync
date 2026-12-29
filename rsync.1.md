@@ -644,6 +644,7 @@ has its own detailed description later in this manpage.
 --temp-dir=DIR, -T       create temporary files in directory DIR
 --fuzzy, -y              find similar file for basis if no dest file
 --fuzzy-tree             look elsewhere in the destination for a delta basis
+--fuzzy-tree-extended    enable extra fuzzy-tree matching and compatibility
 --compare-dest=DIR       also compare destination files relative to DIR
 --copy-dest=DIR          ... and include copies of unchanged files
 --link-dest=DIR          hardlink to files in DIR when unchanged
@@ -3182,6 +3183,15 @@ sign) if you want the local shell to expand it.
     through `-M`. On a push that forces protocol 29, specify `--fuzzy-tree`
     on the initiating command rather than relying on a receiver default or
     a mixed list of `-M` options.
+
+    This branch's extended behavior is enabled by default (`--fuzzy-tree-extended`).
+    Besides the compatibility support above, it recognizes case-insensitive
+    basenames, ranks names by their longest common substring, looks for a
+    similar name in the file's own directory at any size, and for files of
+    32 MiB or more can use a same-extension candidate within 1% of the size.
+    Use `--no-fuzzy-tree-extended` to restrict `--fuzzy-tree` to the upstream
+    read-only matching and compatibility rules; `--fuzzy-tree-extended` turns
+    those extensions back on and implies `--fuzzy-tree`.
 
 0.  `--compare-dest=DIR`
 

@@ -150,6 +150,12 @@ int daemon_bwlimit = 0;
 int bwlimit = 0;
 int fuzzy_basis = 0;
 int fuzzy_tree = 0;
+/* Extensions beyond the upstream read-only delta-basis behavior.  This
+ * branch defaults them on; an upstream-targeted build can default this off. */
+#ifndef FUZZY_TREE_EXTENDED_DEFAULT
+#define FUZZY_TREE_EXTENDED_DEFAULT 1
+#endif
+int fuzzy_tree_extended = FUZZY_TREE_EXTENDED_DEFAULT;
 int remote_fuzzy_tree = -1; /* Only known when every -M is a tree switch. */
 enum { TREE_LIVE = 1, TREE_FILTERED };
 static int live_fuzzy_tree;
@@ -635,6 +641,7 @@ enum {OPT_SERVER = 1000, OPT_DAEMON, OPT_SENDER, OPT_EXCLUDE, OPT_EXCLUDE_FROM,
       OPT_OLD_COMPRESS, OPT_NEW_COMPRESS, OPT_NO_COMPRESS, OPT_OLD_ARGS,
       OPT_STOP_AFTER, OPT_STOP_AT, OPT_NICE, OPT_NO_NICE, OPT_CHMOD_DEST,
       OPT_PLACEMENT_LOG, OPT_STREAM_TIMEOUT, OPT_FILE_TRANSFER_BUDGET,
+      OPT_FUZZY_TREE_EXTENDED, OPT_NO_FUZZY_TREE_EXTENDED,
       OPT_REFUSED_BASE = 9000};
 
 static struct poptOption long_options[] = {
@@ -813,6 +820,8 @@ static struct poptOption long_options[] = {
   {"fuzzy",           'y', POPT_ARG_NONE,   0, 'y', 0, 0 },
   {"fuzzy-tree",       0,  POPT_ARG_NONE,   &requested_fuzzy_tree, 0, 0, 0 },
   {"no-fuzzy-tree",    0,  POPT_ARG_VAL,    &requested_fuzzy_tree, 0, 0, 0 },
+  {"fuzzy-tree-extended",0,POPT_ARG_NONE,   0, OPT_FUZZY_TREE_EXTENDED, 0, 0 },
+  {"no-fuzzy-tree-extended",0,POPT_ARG_NONE,0, OPT_NO_FUZZY_TREE_EXTENDED, 0, 0 },
   {"server-fuzzy-tree",0,  POPT_ARG_VAL | POPT_ARGFLAG_DOC_HIDDEN, &live_fuzzy_tree, TREE_LIVE, 0, 0 },
   {"server-fuzzy-tree-filtered",0, POPT_ARG_VAL | POPT_ARGFLAG_DOC_HIDDEN, &live_fuzzy_tree, TREE_FILTERED, 0, 0 },
   {"no-fuzzy",         0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
@@ -1711,6 +1720,7 @@ static void read_tree_client_info(poptContext pc, int argc, const char **argv)
 	if (!strchr(s, 't') && !strchr(s, 'T'))
 		return;
 	live_fuzzy_tree = strchr(s, 't') ? TREE_FILTERED : TREE_LIVE;
+	fuzzy_tree_extended = strchr(s, 'E') ? 1 : 0;
 	if (strchr(s, 'N'))
 		requested_fuzzy_tree = 0; /* Later receiver arguments still take precedence. */
 }
@@ -1731,6 +1741,7 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 	int opt, want_dest_type;
 	int orig_protect_args = protect_args;
 	int inherited_fuzzy_tree = fuzzy_tree;
+	BOOL inherited_tree_rules = am_server && local_server && fuzzy_tree_sender_filtered();
 	int check_fuzzy_tree;
 
 	if (argc == 0) {
@@ -1964,6 +1975,15 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 
 		case 'v':
 			verbose++;
+			break;
+
+		case OPT_FUZZY_TREE_EXTENDED:
+			fuzzy_tree_extended = 1;
+			requested_fuzzy_tree = 1;
+			break;
+
+		case OPT_NO_FUZZY_TREE_EXTENDED:
+			fuzzy_tree_extended = 0;
 			break;
 
 		case 'y':
@@ -2608,6 +2628,10 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 	}
 	if (am_server && local_server)
 		set_local_whole_file_default();
+	if (!fuzzy_tree_extended && fuzzy_tree && (am_daemon || (am_server && confine_root))) {
+		strlcpy(err_buf, "--fuzzy-tree is not supported on daemon or confined receivers\n", sizeof err_buf);
+		goto cleanup;
+	}
 #ifndef SUPPORT_FUZZY_TREE
 	if (fuzzy_tree && am_server) {
 		strlcpy(err_buf, "--fuzzy-tree is not supported by this receiver\n", sizeof err_buf);
@@ -2615,8 +2639,13 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 	}
 #endif
 	check_fuzzy_tree = fuzzy_tree_requested();
-	if (check_fuzzy_tree && fuzzy_tree_has_unsupported_rules()) {
-		strlcpy(err_buf, "--fuzzy-tree cannot be combined with --files-from or directory markers\n", sizeof err_buf);
+	if (check_fuzzy_tree && (fuzzy_tree_extended ? fuzzy_tree_has_unsupported_rules()
+	     : (inherited_tree_rules || fuzzy_tree_has_selection_rules()
+	        || live_fuzzy_tree == TREE_FILTERED))) {
+		strlcpy(err_buf, fuzzy_tree_extended
+			? "--fuzzy-tree cannot be combined with --files-from or directory markers\n"
+			: "--fuzzy-tree cannot be combined with filters, --files-from or directory markers\n",
+			sizeof err_buf);
 		goto cleanup;
 	}
 	if (am_daemon && module_id >= 0
@@ -3209,8 +3238,12 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 		goto cleanup;
 	}
 	/* Other options can add receiver rules after the initial parse guard. */
-	if (check_fuzzy_tree && partial_dir && *partial_dir != '/') {
-		strlcpy(err_buf, "--fuzzy-tree cannot be combined with a relative --partial-dir\n", sizeof err_buf);
+	if (check_fuzzy_tree && (partial_dir && *partial_dir != '/'
+	    ? 1 : !fuzzy_tree_extended && filter_list.head)) {
+		strlcpy(err_buf, fuzzy_tree_extended
+			? "--fuzzy-tree cannot be combined with a relative --partial-dir\n"
+			: "--fuzzy-tree cannot be combined with receiver filters\n",
+			sizeof err_buf);
 		goto cleanup;
 	}
 
@@ -3797,6 +3830,8 @@ int maybe_add_e_option(char *buf, int buf_len)
 		 * negotiation; u: include the names of uid and gid zero. */
 		memcpy(buf + x, CLIENT_INFO_BASE_FLAGS, sizeof CLIENT_INFO_BASE_FLAGS - 1);
 		x += sizeof CLIENT_INFO_BASE_FLAGS - 1;
+		if (fuzzy_tree_extended)
+			buf[x++] = 'E';
 		if (am_sender && !local_server && !write_batch && !read_batch
 		 && remote_fuzzy_tree != 0 && (requested_fuzzy_tree != 0 || remote_option_cnt)) {
 			/* The receiver parses -M. A live request is either eligible (T)

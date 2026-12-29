@@ -124,7 +124,8 @@
   are unchanged. Where supported, the temporary output starts as a reflink
   clone of the basis so that only changed blocks are written. Receiver filters,
   legacy zlib compression, --inplace and daemon or confined receivers are
-  supported.
+  supported.  The default also adds extended matching; --no-fuzzy-tree-extended
+  restores the upstream matching and compatibility rules.
 - Added `--ignore-non-existing-directory` to skip source directories which do
   not exist at the destination while still adding files to those which do
   (#595).
