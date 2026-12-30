@@ -156,6 +156,8 @@ int fuzzy_tree = 0;
 #define FUZZY_TREE_EXTENDED_DEFAULT 1
 #endif
 int fuzzy_tree_extended = FUZZY_TREE_EXTENDED_DEFAULT;
+int fuzzy_tree_link = 0;
+int whole_file_implied = 0;
 int remote_fuzzy_tree = -1; /* Only known when every -M is a tree switch. */
 enum { TREE_LIVE = 1, TREE_FILTERED };
 static int live_fuzzy_tree;
@@ -642,6 +644,7 @@ enum {OPT_SERVER = 1000, OPT_DAEMON, OPT_SENDER, OPT_EXCLUDE, OPT_EXCLUDE_FROM,
       OPT_STOP_AFTER, OPT_STOP_AT, OPT_NICE, OPT_NO_NICE, OPT_CHMOD_DEST,
       OPT_PLACEMENT_LOG, OPT_STREAM_TIMEOUT, OPT_FILE_TRANSFER_BUDGET,
       OPT_FUZZY_TREE_EXTENDED, OPT_NO_FUZZY_TREE_EXTENDED,
+      OPT_FUZZY_TREE_LINK, OPT_NO_FUZZY_TREE_LINK,
       OPT_REFUSED_BASE = 9000};
 
 static struct poptOption long_options[] = {
@@ -822,6 +825,8 @@ static struct poptOption long_options[] = {
   {"no-fuzzy-tree",    0,  POPT_ARG_VAL,    &requested_fuzzy_tree, 0, 0, 0 },
   {"fuzzy-tree-extended",0,POPT_ARG_NONE,   0, OPT_FUZZY_TREE_EXTENDED, 0, 0 },
   {"no-fuzzy-tree-extended",0,POPT_ARG_NONE,0, OPT_NO_FUZZY_TREE_EXTENDED, 0, 0 },
+  {"fuzzy-tree-link",   0, POPT_ARG_NONE,   0, OPT_FUZZY_TREE_LINK, 0, 0 },
+  {"no-fuzzy-tree-link",0, POPT_ARG_NONE,   0, OPT_NO_FUZZY_TREE_LINK, 0, 0 },
   {"server-fuzzy-tree",0,  POPT_ARG_VAL | POPT_ARGFLAG_DOC_HIDDEN, &live_fuzzy_tree, TREE_LIVE, 0, 0 },
   {"server-fuzzy-tree-filtered",0, POPT_ARG_VAL | POPT_ARGFLAG_DOC_HIDDEN, &live_fuzzy_tree, TREE_FILTERED, 0, 0 },
   {"no-fuzzy",         0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
@@ -1682,8 +1687,11 @@ static BOOL fuzzy_tree_sender_filtered(void)
 
 void set_local_whole_file_default(void)
 {
-	if (whole_file < 0 && !write_batch && !fuzzy_tree)
+	if (whole_file < 0 && !write_batch && (!fuzzy_tree || fuzzy_tree_extended)) {
 		whole_file = 1;
+		if (fuzzy_tree && fuzzy_tree_extended)
+			whole_file_implied = 1;
+	}
 }
 
 /* Only the compact option group immediately after --server carries client
@@ -1720,7 +1728,8 @@ static void read_tree_client_info(poptContext pc, int argc, const char **argv)
 	if (!strchr(s, 't') && !strchr(s, 'T'))
 		return;
 	live_fuzzy_tree = strchr(s, 't') ? TREE_FILTERED : TREE_LIVE;
-	fuzzy_tree_extended = strchr(s, 'E') ? 1 : 0;
+	fuzzy_tree_link = strchr(s, 'K') ? 1 : 0;
+	fuzzy_tree_extended = (strchr(s, 'E') || fuzzy_tree_link) ? 1 : 0;
 	if (strchr(s, 'N'))
 		requested_fuzzy_tree = 0; /* Later receiver arguments still take precedence. */
 }
@@ -1984,6 +1993,16 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 
 		case OPT_NO_FUZZY_TREE_EXTENDED:
 			fuzzy_tree_extended = 0;
+			break;
+
+		case OPT_FUZZY_TREE_LINK:
+			fuzzy_tree_link = 1;
+			fuzzy_tree_extended = 1;
+			requested_fuzzy_tree = 1;
+			break;
+
+		case OPT_NO_FUZZY_TREE_LINK:
+			fuzzy_tree_link = 0;
 			break;
 
 		case 'y':
@@ -2622,6 +2641,14 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 		strlcpy(err_buf, "--fuzzy-tree is a receiver option\n", sizeof err_buf);
 		goto cleanup;
 	}
+	if (fuzzy_tree_link && !fuzzy_tree_extended) {
+		strlcpy(err_buf, "--fuzzy-tree-link requires --fuzzy-tree-extended\n", sizeof err_buf);
+		goto cleanup;
+	}
+	if (fuzzy_tree_link && !fuzzy_tree) {
+		strlcpy(err_buf, "--fuzzy-tree-link requires --fuzzy-tree\n", sizeof err_buf);
+		goto cleanup;
+	}
 	if (fuzzy_tree && !inherited_fuzzy_tree && am_server && local_server && whole_file != 0) {
 		strlcpy(err_buf, "--fuzzy-tree supplied through -M needs --no-whole-file for a local copy\n", sizeof err_buf);
 		goto cleanup;
@@ -2715,6 +2742,15 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 	if (write_batch && read_batch) {
 		snprintf(err_buf, sizeof err_buf,
 			"--write-batch and --read-batch can not be used together\n");
+		goto cleanup;
+	}
+	if (fuzzy_tree_extended && (fuzzy_tree || requested_fuzzy_tree > 0)
+	 && (write_batch || read_batch)) {
+		/* A batch records basis choices that depend on the receiving
+		 * tree at the time it was written. */
+		snprintf(err_buf, sizeof err_buf,
+			"--fuzzy-tree cannot be used with --%s-batch\n",
+			read_batch ? "read" : "write");
 		goto cleanup;
 	}
 	if (write_batch > 0 || read_batch) {
@@ -3057,6 +3093,11 @@ int parse_arguments(int *argc_p, const char ***argv_p)
 	}
 
 	if (append_mode) {
+		if (fuzzy_tree && fuzzy_tree_extended) {
+			snprintf(err_buf, sizeof err_buf,
+				 "--append cannot be used with --fuzzy-tree\n");
+			goto cleanup;
+		}
 		if (whole_file > 0) {
 			snprintf(err_buf, sizeof err_buf,
 				 "--append cannot be used with --whole-file\n");
@@ -3590,6 +3631,8 @@ void server_options(char **args, int *argc_p)
 			if (protocol_version < 30)
 				ADD_SERVER_ARG(fuzzy_tree_sender_filtered() ? "--server-fuzzy-tree-filtered" : "--server-fuzzy-tree");
 			ADD_SERVER_ARG("--fuzzy-tree");
+			if (fuzzy_tree_link)
+				ADD_SERVER_ARG("--fuzzy-tree-link");
 		}
 		if (max_delete > 0) {
 			if (asprintf(&arg, "--max-delete=%d", max_delete) < 0)
@@ -3832,6 +3875,8 @@ int maybe_add_e_option(char *buf, int buf_len)
 		x += sizeof CLIENT_INFO_BASE_FLAGS - 1;
 		if (fuzzy_tree_extended)
 			buf[x++] = 'E';
+		if (fuzzy_tree_link)
+			buf[x++] = 'K';
 		if (am_sender && !local_server && !write_batch && !read_batch
 		 && remote_fuzzy_tree != 0 && (requested_fuzzy_tree != 0 || remote_option_cnt)) {
 			/* The receiver parses -M. A live request is either eligible (T)

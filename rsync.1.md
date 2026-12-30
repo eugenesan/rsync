@@ -644,7 +644,8 @@ has its own detailed description later in this manpage.
 --temp-dir=DIR, -T       create temporary files in directory DIR
 --fuzzy, -y              find similar file for basis if no dest file
 --fuzzy-tree             look elsewhere in the destination for a delta basis
---fuzzy-tree-extended    enable extra fuzzy-tree matching and compatibility
+--fuzzy-tree-extended    enable extended fuzzy-tree matching and compatibility
+--fuzzy-tree-link        allow fuzzy-tree matches to share the donor inode
 --compare-dest=DIR       also compare destination files relative to DIR
 --copy-dest=DIR          ... and include copies of unchanged files
 --link-dest=DIR          hardlink to files in DIR when unchanged
@@ -3125,73 +3126,105 @@ sign) if you want the local shell to expand it.
 
 0.  `--fuzzy-tree`
 
-    When a regular file is missing, look in other directories under the
-    selected destination for a non-empty, read-only delta basis. An exact
-    basename takes precedence. Competing exact names need a unique best size
-    and path match. For renamed files, rsync considers similar-sized files
-    and prefers a uniquely matching name stem. A sole candidate with the
-    same extension can also be tried. This includes a sole extensionless
-    candidate for an extensionless source.
-    For example, a pull of `new/archive.bin` can reuse blocks from
-    `old/archive.bin` after a directory move. Existing destination, partial,
-    alternate and explicitly requested [`--fuzzy`](#opt) bases take
-    precedence.
-
-    The candidate supplies bytes only. Rsync reconstructs and verifies the
-    new file normally, even if the candidate has the same size and timestamp.
-    It does not hard-link, rename or reuse the candidate's inode or permissions.
-    Where the destination filesystem supports reflinks, the temporary output
-    may start as a copy-on-write reflink of the candidate so that only changed
-    blocks are written; the candidate itself is unchanged, and this falls back
-    to normal reconstruction when unavailable. A newly created
-    [`--inplace`](#opt) file can also start as a reflink clone of its tree
-    basis. Deletions run at their usual times: a file removed before selection
-    is unavailable. As with other delta bases, the sender receives block
-    signatures from the chosen donor.
-
-    The receiving side scans once, on its first eligible miss. If it cannot
-    reserve enough file descriptors, it transfers normally without scanning.
-    The scan does not follow symlinks and respects [`--one-file-system`](#opt)
-    and receiver filters, including per-directory merge files and daemon module
-    filters.
-    An incomplete scan, an ambiguous choice or an unavailable donor leaves
-    the ordinary transfer unchanged. The scan is limited to
-    1,048,576 directory entries, 64 MiB of pathnames and 32 directory levels
-    below the destination root. Each lookup considers at most 512 candidates,
-    whether by exact name or by size. If the group exceeds this limit or the
-    remaining transfer-wide allowance of 1,000,000 candidates, rsync skips
-    the whole group. Protocol 29 does not report every skipped source file.
-    If all donor slots are busy and the receiver stops reporting progress,
-    rsync continues without another tree donor until a slot becomes free.
+    When a regular file is missing, look anywhere in the destination tree for a
+    basis for it, so that renamed, moved and copied files and directories
+    (whether or not they were also changed) are not sent again.  The receiving
+    side scans once, on its first eligible miss.  The walk does not follow
+    symlinks and respects [`--one-file-system`](#opt), receiver filters,
+    per-directory merge files and daemon module excludes.  The scan is limited
+    to 1,048,576 directory entries, 64 MiB of pathnames and 32 directory levels
+    below the destination root.  The scan is skipped when there are no missing
+    regular files.
 
     This option requires protocol 29 or newer and a receiver built with
-    descriptor passing and regular-file-only opens (see `rsync -VV`). No lookup
+    descriptor passing and regular-file-only opens (see `rsync -VV`).  No lookup
     is made for a single output filename, a dry run, explicit whole-file
     transfers, [`--write-devices`](#opt), FIFO input, batch mode or fake-super
-    transfers.
-    Recording a batch does not disable ordinary delta bases. Live tree lookup
-    refuses directory markers, `--files-from` and a relative
-    [`--partial-dir`](#opt). [`--delay-updates`](#opt) uses a relative partial
-    directory by default.
-    Local copies ordinarily use whole-file transfers; this option instead
-    selects deltas unless `--whole-file` was explicitly requested. On a
-    remote-shell push, both the initiating client and the remote receiver
-    must understand this option. Use `--no-fuzzy-tree` to turn off a receiver
-    default. A pull does not require a new sender.
-    Sender-side remote options on a pull cannot be combined with this lookup.
-    For a local copy, use `--no-whole-file` if setting `--fuzzy-tree` only
-    through `-M`. On a push that forces protocol 29, specify `--fuzzy-tree`
-    on the initiating command rather than relying on a receiver default or
-    a mixed list of `-M` options.
+    transfers.  A remote receiver must support this option; use
+    `--no-fuzzy-tree` to turn it off again.  On a remote-shell push, both the
+    initiating client and the remote receiver must understand this option.  A
+    pull does not require a new sender.  Sender-side remote options on a pull
+    cannot be combined with this lookup.
 
-    This branch's extended behavior is enabled by default (`--fuzzy-tree-extended`).
-    Besides the compatibility support above, it recognizes case-insensitive
-    basenames, ranks names by their longest common substring, looks for a
-    similar name in the file's own directory at any size, and for files of
-    32 MiB or more can use a same-extension candidate within 1% of the size.
-    Use `--no-fuzzy-tree-extended` to restrict `--fuzzy-tree` to the upstream
-    read-only matching and compatibility rules; `--fuzzy-tree-extended` turns
-    those extensions back on and implies `--fuzzy-tree`.
+    This branch has an extended implementation enabled by default
+    (`--fuzzy-tree-extended`) that preserves the complete original feature
+    set.  The merged baseline behavior remains available with
+    `--no-fuzzy-tree-extended`, which disables the extensions below, restores
+    the baseline matching rules and compatibility refusals, and disables
+    reflink cloning.  `--fuzzy-tree-extended` implies `--fuzzy-tree`;
+    `--fuzzy-tree-link` also implies it.
+
+    With the extended implementation:
+
+    - Candidates are extraneous regular files (files in the destination that
+      are not part of the transfer) and files of the transfer that are already
+      up to date (files this run leaves alone).  Matching tries, strongest
+      first: an exact match; the same basename (ignoring case) preferring the
+      longest common trailing path; a similar name in the file's own directory
+      (at any size, preferring the same extension, then another extension, then
+      the same size and modified second); for files of at least 8 KiB, a
+      similar name with the same extension in the directory that already-matched
+      siblings of the new directory came from, and a similar name with the same
+      extension and a similar size anywhere; and for files of at least 32 MiB,
+      the same extension and nearly the same size.  Names are compared without
+      their extensions and ignoring case; a similar name has a longest common
+      substring covering most of the shorter name.  Delta-tier proposals are
+      assigned globally, best first, with each donor used at most once.
+
+    - Exact matches are created locally without transferring data.  Without
+      `--checksum`, an exact match requires the same size and the same modified
+      time down to equal non-zero nanoseconds, paired only when unambiguous
+      (files given one timestamp together are matched by name and place, or
+      else left to verification).  A whole-second modified time is not enough;
+      use [`--checksum`](#opt) or let the file be verified as a delta basis.
+      An exact match is copied locally, starting as a reflink clone where the
+      filesystem supports it.
+
+    - With `--fuzzy-tree-link`, an exact match that is an extraneous file, has
+      matching attributes and is used with a [`--delete`](#opt) option is
+      hard-linked to its new name instead of copied (not with
+      [`--inplace`](#opt)).  `--inplace` always copies, so a later in-place
+      update cannot write through a shared inode.
+
+    - Other matches are read-only delta bases.  Where the filesystem supports
+      reflinks, the temporary output starts as a copy-on-write clone of the
+      basis so that only changed blocks are written.  This also applies to a
+      new [`--inplace`](#opt) file and, on a local copy, to updates of an
+      existing file whose basis can be cloned.  A local copy uses whole-file
+      transfers by default, and uses delta updates only where the basis can be
+      cloned or where verification can link it; [`--no-whole-file`](#opt)
+      always selects delta bases and [`--whole-file`](#opt) never does.
+
+    - With `--fuzzy-tree-link`, a delta basis that has the same size and
+      modified time (to the second) and could safely be hard-linked is verified
+      instead of written: the receiver writes nothing while every block matches
+      at its own offset, and if the whole file and its checksum verify, links
+      the basis to the new name.  This also applies to local copies and avoids
+      rewriting unchanged files that have whole-second timestamps.  The
+      generator's local copies are included in the "4 KiB logical blocks
+      touched" statistics.
+
+    - A basis that [`--delete-before`](#opt) or [`--delete-during`](#opt) would
+      remove is deleted at the end of the transfer instead, along with a
+      directory holding it, after every basis has been used.  Old files are
+      never modified, so other hard links to them, snapshot trees and backups
+      keep their content.  Receiver filters, legacy zlib compression,
+      [`--inplace`](#opt), daemon modules and `--confine-root` receivers are
+      supported in extended mode.  As in the original feature,
+      [`--append`](#opt), [`--read-batch`](#opt) and
+      [`--write-batch`](#opt) are refused in extended mode.
+
+    The baseline read-only behavior (enabled with
+    `--no-fuzzy-tree-extended`) is: the candidate supplies bytes only, the new
+    file is reconstructed and verified normally even when the candidate has
+    the same size and timestamp, and the candidate's inode, permissions and
+    deletion timing are never reused or changed.  That mode also refuses
+    receiver filters and daemon or confined receivers, and keeps the baseline
+    name/size matching rules.  `--fuzzy-tree-link` requires extended mode.
+
+    The `--info=copy1` level reports whether an exact match was linked or
+    copied, or a basis was used for a delta or verification; `--debug=FUZZY`
+    reports the match counts and selection details.
 
 0.  `--compare-dest=DIR`
 

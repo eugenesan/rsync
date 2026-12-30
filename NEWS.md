@@ -124,8 +124,11 @@
   are unchanged. Where supported, the temporary output starts as a reflink
   clone of the basis so that only changed blocks are written. Receiver filters,
   legacy zlib compression, --inplace and daemon or confined receivers are
-  supported.  The default also adds extended matching; --no-fuzzy-tree-extended
-  restores the upstream matching and compatibility rules.
+  supported.  The default extended mode (--fuzzy-tree-extended) also copies
+  exact matches locally, defers deletion of bases, and uses the full matching
+  tiers; --no-fuzzy-tree-extended restores the merged read-only matching and
+  compatibility rules.  --fuzzy-tree-link is a separate opt-in for
+  hard-linking exact or verified bases.
 - Added `--ignore-non-existing-directory` to skip source directories which do
   not exist at the destination while still adding files to those which do
   (#595).
